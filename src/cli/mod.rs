@@ -23,10 +23,11 @@ enum Commands {
     /// Check if the daemon is running
     Status,
 
-    /// Install shell plugin for the given shell
+    /// Install shell plugin (interactive wizard if no shell is specified)
     Setup {
-        /// Shell to set up (zsh, bash, fish, powershell)
-        shell: String,
+        /// Shell to set up (zsh, bash, fish, powershell, pwsh).
+        /// If omitted, launches an interactive setup wizard.
+        shell: Option<String>,
     },
 
     /// Test completions from the command line
@@ -43,7 +44,8 @@ pub fn run() {
         Commands::Start => daemon_ctl::start(),
         Commands::Stop => daemon_ctl::stop(),
         Commands::Status => daemon_ctl::status(),
-        Commands::Setup { shell } => setup::setup_shell(&shell),
+        Commands::Setup { shell: Some(s) } => setup::setup_shell(&s),
+        Commands::Setup { shell: None } => setup::setup_interactive(),
         Commands::Complete { input } => daemon_ctl::complete(&input),
     };
 
