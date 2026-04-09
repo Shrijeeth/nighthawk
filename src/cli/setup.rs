@@ -1,6 +1,9 @@
 use super::paths;
 use std::path::{Path, PathBuf};
 
+/// Supported shell identifiers.
+const SUPPORTED_SHELLS: &[&str] = &["zsh", "bash", "fish", "powershell", "pwsh"];
+
 /// Map shell name to plugin filename and rc file path.
 fn shell_info(shell: &str) -> Result<(&str, PathBuf), String> {
     let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
@@ -34,7 +37,7 @@ fn shell_info(shell: &str) -> Result<(&str, PathBuf), String> {
             ))
         }
         _ => Err(format!(
-            "Unknown shell: {shell}\nSupported: zsh, bash, fish, powershell"
+            "Unknown shell: {shell}\nSupported: zsh, bash, fish, powershell, pwsh"
         )),
     }
 }
@@ -55,7 +58,7 @@ fn plugin_content(filename: &str) -> Option<&'static str> {
 fn find_specs_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Dev layout: target/debug/ → repo root specs/
+            // Dev layout: target/debug/ -> repo root specs/
             let repo_specs = dir.join("../../specs");
             if repo_specs.exists() {
                 return Some(repo_specs);
@@ -210,18 +213,391 @@ fn path_line(shell: &str, bin_dir: &Path) -> String {
     let dir_str = bin_dir.to_string_lossy();
     match shell {
         "powershell" | "pwsh" => format!(
-            "\n# nighthawk — add to PATH\n\
+            "\n# nighthawk \u2014 add to PATH\n\
              if ($env:Path -notlike \"*{}*\") {{ $env:Path = \"{};$env:Path\" }}\n",
             dir_str, dir_str
         ),
         "fish" => format!(
-            "\n# nighthawk — add to PATH\nfish_add_path \"{}\"\n",
+            "\n# nighthawk \u2014 add to PATH\nfish_add_path \"{}\"\n",
             dir_str
         ),
         _ => format!(
-            "\n# nighthawk — add to PATH\nexport PATH=\"{}:$PATH\"\n",
+            "\n# nighthawk \u2014 add to PATH\nexport PATH=\"{}:$PATH\"\n",
             dir_str
         ),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shell detection helpers (for interactive wizard)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Friendly display name for a shell identifier.
+fn shell_display_name(shell: &str) -> &str {
+    match shell {
+        "zsh" => "Zsh",
+        "bash" => "Bash",
+        "fish" => "Fish",
+        "powershell" => "PowerShell (5.1 / Windows)",
+        "pwsh" => "PowerShell 7+ (pwsh)",
+        _ => shell,
+    }
+}
+
+/// Normalize raw shell paths / names into a supported identifier.
+/// For example: "/usr/bin/zsh" -> "zsh", "pwsh.exe" -> "pwsh".
+fn normalize_shell_name(raw: &str) -> String {
+    // Extract the binary name from a path (e.g., /usr/bin/zsh -> zsh)
+    let name = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw)
+        .rsplit('\\')
+        .next()
+        .unwrap_or(raw);
+
+    // Strip .exe suffix on Windows
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+
+    // Lowercase for consistent matching
+    let lower = name.to_lowercase();
+
+    // Map common aliases
+    match lower.as_str() {
+        "zsh" => "zsh".to_string(),
+        "bash" => "bash".to_string(),
+        "fish" => "fish".to_string(),
+        "powershell" => "powershell".to_string(),
+        "pwsh" => "pwsh".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Try to detect the current shell from environment variables.
+/// Returns `Some("zsh")` etc. if a supported shell is detected, `None` otherwise.
+fn detect_shell() -> Option<String> {
+    // 1. Check specific env vars first (most reliable)
+    if std::env::var("ZSH_VERSION").is_ok() {
+        return Some("zsh".to_string());
+    }
+    if std::env::var("BASH_VERSION").is_ok() {
+        return Some("bash".to_string());
+    }
+    if std::env::var("FISH_VERSION").is_ok() {
+        return Some("fish".to_string());
+    }
+    // PowerShell sets PSModulePath
+    if std::env::var("PSModulePath").is_ok() {
+        // Distinguish 5.1 vs 7+: check if pwsh is on PATH
+        if let Ok(path) = std::env::var("PATH") {
+            if path.to_lowercase().contains("powershell\\7")
+                || path.to_lowercase().contains("powershell/7")
+            {
+                return Some("pwsh".to_string());
+            }
+        }
+        return Some("powershell".to_string());
+    }
+
+    // 2. Fall back to $SHELL (common on Unix)
+    if let Ok(shell_var) = std::env::var("SHELL") {
+        let normalized = normalize_shell_name(&shell_var);
+        if SUPPORTED_SHELLS.contains(&normalized.as_str()) {
+            return Some(normalized);
+        }
+    }
+
+    None
+}
+
+/// Count the number of JSON spec files in the specs directory.
+fn count_specs(specs_dir: &Path) -> usize {
+    std::fs::read_dir(specs_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .map(|ext| ext == "json")
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Interactive setup wizard
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Interactive setup wizard launched when `nh setup` is run with no arguments.
+pub fn setup_interactive() -> Result<(), Box<dyn std::error::Error>> {
+    use dialoguer::{Confirm, Select};
+
+    println!();
+    println!("Welcome to nighthawk! Let's get you set up.");
+    println!();
+
+    // ── Step 1: Detect or prompt for shell ──
+    let shell = match detect_shell() {
+        Some(detected) => {
+            let display = shell_display_name(&detected);
+            let confirmed = Confirm::new()
+                .with_prompt(format!("Detected shell: {display}. Is this correct?"))
+                .default(true)
+                .interact()?;
+
+            if confirmed {
+                detected
+            } else {
+                prompt_shell_selection()?
+            }
+        }
+        None => {
+            println!("Could not auto-detect your shell.");
+            prompt_shell_selection()?
+        }
+    };
+
+    let display = shell_display_name(&shell);
+    println!();
+    println!("Setting up nighthawk for {display}...");
+    println!();
+
+    // Track outcomes for the summary
+    let mut steps_ok: Vec<String> = Vec::new();
+    let mut steps_warn: Vec<String> = Vec::new();
+
+    // ── Step 2: Install shell plugin ──
+    match install_plugin(&shell) {
+        Ok(()) => {
+            println!("  \u2713 Installed shell plugin");
+            steps_ok.push("Shell plugin installed".to_string());
+        }
+        Err(e) => {
+            println!("  \u2717 Shell plugin: {e}");
+            steps_warn.push(format!("Shell plugin failed: {e}"));
+        }
+    }
+
+    // ── Step 3: Copy specs ──
+    let specs_dest = paths::specs_dir();
+    match ensure_specs(&specs_dest) {
+        Ok(true) => {
+            let n = count_specs(&specs_dest);
+            println!("  \u2713 Copied {n} CLI specs");
+            steps_ok.push(format!("{n} CLI specs installed"));
+        }
+        Ok(false) => {
+            println!("  \u2713 CLI specs already up to date");
+            steps_ok.push("CLI specs already up to date".to_string());
+        }
+        Err(e) => {
+            println!("  \u2717 Specs: {e}");
+            steps_warn.push(format!("Specs failed: {e}"));
+        }
+    }
+
+    // ── Step 4: Create default config ──
+    match ensure_config() {
+        Ok(true) => {
+            println!("  \u2713 Created default config");
+            steps_ok.push("Default config created".to_string());
+        }
+        Ok(false) => {
+            println!("  \u2713 Config already exists");
+            steps_ok.push("Config already exists".to_string());
+        }
+        Err(e) => {
+            println!("  \u2717 Config: {e}");
+            steps_warn.push(format!("Config creation failed: {e}"));
+        }
+    }
+
+    // ── Step 5: Install binaries ──
+    let installed_bin_dir = match install_binaries() {
+        Ok(Some(dir)) => {
+            println!("  \u2713 Installed binaries to {}", dir.display());
+            steps_ok.push(format!("Binaries installed to {}", dir.display()));
+            Some(dir)
+        }
+        Ok(None) => {
+            println!("  - Skipped binary install (not applicable)");
+            None
+        }
+        Err(e) => {
+            println!("  \u2717 Binary install: {e}");
+            steps_warn.push(format!("Binary install failed: {e}"));
+            None
+        }
+    };
+
+    // ── Step 6: Configure rc file (source line + PATH) ──
+    match configure_shell_rc(&shell, installed_bin_dir.as_deref()) {
+        Ok(msg) => {
+            println!("  \u2713 {msg}");
+            steps_ok.push(msg);
+        }
+        Err(e) => {
+            println!("  \u2717 Shell config: {e}");
+            steps_warn.push(format!("Shell config failed: {e}"));
+        }
+    }
+
+    // ── Step 7: Start daemon ──
+    match super::daemon_ctl::start() {
+        Ok(()) => {
+            println!("  \u2713 Daemon started");
+            steps_ok.push("Daemon started".to_string());
+        }
+        Err(e) => {
+            println!("  \u2717 Daemon: {e}");
+            steps_warn.push(format!("Daemon failed to start: {e}"));
+        }
+    }
+
+    // ── Summary ──
+    println!();
+    if steps_warn.is_empty() {
+        println!("Done! All {} steps completed successfully.", steps_ok.len());
+    } else {
+        println!(
+            "Done! {} steps succeeded, {} warnings:",
+            steps_ok.len(),
+            steps_warn.len()
+        );
+        for w in &steps_warn {
+            println!("  \u26a0 {w}");
+        }
+    }
+    println!();
+    println!("Restart your shell to activate nighthawk.");
+    println!();
+
+    Ok(())
+}
+
+/// Prompt the user to select a shell from the supported list.
+fn prompt_shell_selection() -> Result<String, Box<dyn std::error::Error>> {
+    use dialoguer::Select;
+
+    let display_names: Vec<&str> = SUPPORTED_SHELLS
+        .iter()
+        .map(|s| shell_display_name(s))
+        .collect();
+
+    let selection = Select::new()
+        .with_prompt("Which shell do you use?")
+        .items(&display_names)
+        .default(0)
+        .interact()?;
+
+    Ok(SUPPORTED_SHELLS[selection].to_string())
+}
+
+/// Install the shell plugin file to the plugin directory.
+fn install_plugin(shell: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (plugin_filename, _) =
+        shell_info(shell).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    let content = plugin_content(plugin_filename)
+        .ok_or(format!("No embedded plugin for: {plugin_filename}"))?;
+
+    let plugin_dest = paths::plugin_dir().join(plugin_filename);
+    if let Some(parent) = plugin_dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&plugin_dest, content.replace("\r\n", "\n"))?;
+
+    Ok(())
+}
+
+/// Configure the shell's rc file with the source line and PATH entry.
+/// Returns a human-readable message on success.
+fn configure_shell_rc(
+    shell: &str,
+    installed_bin_dir: Option<&Path>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (plugin_filename, rc_path) =
+        shell_info(shell).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    let plugin_dest = paths::plugin_dir().join(plugin_filename);
+
+    // Fish uses conf.d, no rc file editing needed
+    if shell == "fish" {
+        if let Some(bin_dir) = installed_bin_dir {
+            let fish_path_line = path_line("fish", bin_dir);
+            let fish_conf_dir = dirs::config_dir()
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".config")
+                })
+                .join("fish")
+                .join("conf.d");
+            let path_conf = fish_conf_dir.join("nighthawk_path.fish");
+            if !path_conf.exists() {
+                std::fs::create_dir_all(&fish_conf_dir)?;
+                std::fs::write(&path_conf, fish_path_line)?;
+                return Ok(format!("Added PATH to {}", path_conf.display()));
+            }
+        }
+        return Ok(format!("Fish plugin installed to {}", rc_path.display()));
+    }
+
+    let source_line = if shell == "powershell" || shell == "pwsh" {
+        format!(
+            "\n# nighthawk \u2014 terminal autocomplete\n. \"{}\"\n",
+            plugin_dest.display()
+        )
+    } else {
+        format!(
+            "\n# nighthawk \u2014 terminal autocomplete\nsource \"{}\"\n",
+            plugin_dest.display()
+        )
+    };
+
+    let rc_contents = if rc_path.exists() {
+        std::fs::read_to_string(&rc_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let already_configured = rc_path.exists() && rc_contents.contains(plugin_filename);
+
+    let needs_path = installed_bin_dir
+        .as_ref()
+        .is_some_and(|bin_dir| !rc_contents.contains(&bin_dir.to_string_lossy().to_string()));
+
+    if already_configured && !needs_path {
+        return Ok(format!("Already configured in {}", rc_path.display()));
+    }
+
+    if let Some(parent) = rc_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rc_path)?;
+
+    if !already_configured {
+        std::io::Write::write_all(&mut file, source_line.as_bytes())?;
+    }
+
+    if needs_path {
+        if let Some(bin_dir) = installed_bin_dir {
+            let pl = path_line(shell, bin_dir);
+            std::io::Write::write_all(&mut file, pl.as_bytes())?;
+        }
+    }
+
+    if already_configured {
+        Ok(format!("Added PATH to {}", rc_path.display()))
+    } else {
+        Ok(format!("Configured {}", rc_path.display()))
     }
 }
 
@@ -267,9 +643,9 @@ pub fn setup_shell(shell: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // 4. Build rc file additions: source line + PATH line
+    // 5. Build rc file additions: source line + PATH line
     if shell == "fish" {
-        // Fish uses conf.d — copying the file IS the plugin setup
+        // Fish uses conf.d u2014 copying the file IS the plugin setup
         // But we still need PATH for the install dir
         if let Some(ref bin_dir) = installed_bin_dir {
             let fish_path_line = path_line("fish", bin_dir);
@@ -294,12 +670,12 @@ pub fn setup_shell(shell: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     let source_line = if shell == "powershell" || shell == "pwsh" {
         format!(
-            "\n# nighthawk — terminal autocomplete\n. \"{}\"\n",
+            "\n# nighthawk \u2014 terminal autocomplete\n. \"{}\"\n",
             plugin_dest.display()
         )
     } else {
         format!(
-            "\n# nighthawk — terminal autocomplete\nsource \"{}\"\n",
+            "\n# nighthawk \u2014 terminal autocomplete\nsource \"{}\"\n",
             plugin_dest.display()
         )
     };
@@ -364,6 +740,8 @@ pub fn setup_shell(shell: &str) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    // --- Existing tests (backward compatibility) ---
+
     #[test]
     fn powershell_shell_info_returns_ps1_plugin() {
         let (filename, _) = shell_info("powershell").unwrap();
@@ -414,7 +792,7 @@ mod tests {
     fn powershell_source_line_uses_dot_source() {
         let plugin_path = PathBuf::from(r"C:\Users\test\nighthawk.ps1");
         let source_line = format!(
-            "\n# nighthawk — terminal autocomplete\n. \"{}\"\n",
+            "\n# nighthawk \u2014 terminal autocomplete\n. \"{}\"\n",
             plugin_path.display()
         );
         assert!(source_line.contains(". \""), "Should use dot-source syntax");
@@ -484,6 +862,90 @@ mod tests {
             assert!(
                 dir_str.contains(".local") && dir_str.contains("bin"),
                 "Expected Unix install path, got: {dir_str}"
+            );
+        }
+    }
+
+    // --- New tests for interactive setup helpers ---
+
+    #[test]
+    fn normalize_known_shells() {
+        assert_eq!(normalize_shell_name("/usr/bin/zsh"), "zsh");
+        assert_eq!(normalize_shell_name("/bin/bash"), "bash");
+        assert_eq!(normalize_shell_name("/usr/local/bin/fish"), "fish");
+        assert_eq!(normalize_shell_name("pwsh"), "pwsh");
+        assert_eq!(normalize_shell_name("powershell"), "powershell");
+    }
+
+    #[test]
+    fn normalize_strips_exe_suffix() {
+        assert_eq!(normalize_shell_name("pwsh.exe"), "pwsh");
+        assert_eq!(normalize_shell_name("powershell.exe"), "powershell");
+    }
+
+    #[test]
+    fn normalize_is_case_insensitive() {
+        assert_eq!(normalize_shell_name("ZSH"), "zsh");
+        assert_eq!(normalize_shell_name("BASH"), "bash");
+        assert_eq!(normalize_shell_name("Fish"), "fish");
+    }
+
+    #[test]
+    fn normalize_unknown_shell_passes_through() {
+        assert_eq!(normalize_shell_name("nushell"), "nushell");
+        assert_eq!(normalize_shell_name("/usr/bin/nu"), "nu");
+    }
+
+    #[test]
+    fn shell_display_name_maps_correctly() {
+        assert_eq!(shell_display_name("zsh"), "Zsh");
+        assert_eq!(shell_display_name("bash"), "Bash");
+        assert_eq!(shell_display_name("fish"), "Fish");
+        assert_eq!(shell_display_name("powershell"), "PowerShell (5.1 / Windows)");
+        assert_eq!(shell_display_name("pwsh"), "PowerShell 7+ (pwsh)");
+    }
+
+    #[test]
+    fn shell_display_name_unknown_returns_input() {
+        assert_eq!(shell_display_name("nushell"), "nushell");
+    }
+
+    #[test]
+    fn supported_shells_list_is_complete() {
+        // All shells in SUPPORTED_SHELLS must be recognized by shell_info
+        for &shell in SUPPORTED_SHELLS {
+            assert!(
+                shell_info(shell).is_ok(),
+                "{shell} is in SUPPORTED_SHELLS but not recognized by shell_info"
+            );
+        }
+    }
+
+    #[test]
+    fn count_specs_handles_missing_dir() {
+        let nonexistent = Path::new("/tmp/nighthawk_nonexistent_dir_xyz");
+        assert_eq!(count_specs(nonexistent), 0);
+    }
+
+    #[test]
+    fn count_specs_counts_json_files() {
+        let tmp = std::env::temp_dir().join("nighthawk_test_count_specs");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("git.json"), "{}").unwrap();
+        std::fs::write(tmp.join("curl.json"), "{}").unwrap();
+        std::fs::write(tmp.join("readme.txt"), "ignore").unwrap();
+        assert_eq!(count_specs(&tmp), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_shell_returns_supported_or_none() {
+        // detect_shell should return either None or a supported shell
+        if let Some(shell) = detect_shell() {
+            assert!(
+                SUPPORTED_SHELLS.contains(&shell.as_str()),
+                "detect_shell returned unsupported shell: {shell}"
             );
         }
     }
